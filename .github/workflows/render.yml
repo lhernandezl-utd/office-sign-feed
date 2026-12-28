@@ -1,0 +1,49 @@
+name: render
+on:
+  schedule:
+    - cron: "5,35 12-23 * * 1-5"   # every 30 minutes, about 6 a.m. to 6 p.m. US Central (times are UTC)
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Fonts (Barlow, SIL Open Font License)
+        run: |
+          mkdir -p fonts
+          for f in Barlow-Bold Barlow-SemiBold Barlow-Medium; do
+            curl -sfL -o "fonts/$f.ttf" "https://github.com/google/fonts/raw/main/ofl/barlow/$f.ttf"
+          done
+      - name: Render
+        env:
+          BLOCKED_PATTERN: ${{ secrets.BLOCKED_PATTERN }}
+        run: python render.py fonts site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Keep the schedule alive (GitHub pauses scheduled jobs after 60 days without a commit)
+        if: github.event_name == 'schedule'
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt $(( 40 * 86400 )) ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the scheduled job active"
+            git push
+          fi
