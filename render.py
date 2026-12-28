@@ -2,6 +2,8 @@
 
     live0  the weather for the UT Dallas campus (National Weather Service forecast)
     live1  one AI headline in the lab's own words (official lab news feeds), filtered
+    live2  one story from UT Dallas News (news.utdallas.edu), in the university's own words
+    live3  upcoming AI-related events at UT Dallas (calendar.utdallas.edu); left out when there are none
 
 Writes site/live<N>.bin (1 bit per pixel, black = bit set, rows of 100 bytes), site/live<N>.png and
 site/status.json. A frame that cannot be made is left out, and the sign keeps showing its last good copy for
@@ -13,12 +15,18 @@ environment variable (a repository secret). Without that variable no headline is
 
     python render.py <fonts dir> <out dir>
 """
-import gzip, html, json, math, os, pathlib, re, sys, urllib.request
+import gzip, html, json, math, os, pathlib, re, ssl, sys, urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from PIL import Image, ImageDraw, ImageFont
+
+try:   # Mozilla's certificate list, so a site's newer root is trusted wherever this runs
+    import certifi
+    TLS = ssl.create_default_context(cafile=certifi.where())
+except ImportError:
+    TLS = None
 
 FONTS, OUT = map(pathlib.Path, sys.argv[1:3])
 W, H, M, BAND = 800, 480, 40, 72
@@ -53,13 +61,19 @@ LOOKS_LIKE_CODE = re.compile(r"[<>{}]|class=|href=|&[a-z]+;", re.I)
 BOILERPLATE = re.compile(r"^(?:openai|google(?: deepmind)?|deepmind|microsoft|nvidia|meta)\b[^.]{0,40}\bis (?:an?|the)\b", re.I)
 META_DESC = re.compile(r'<meta[^>]+(?:name|property)="(?:og:)?description"[^>]+content="([^"]*)"', re.I)
 MAX_TITLE, MAX_SUMMARY = 110, 260
+UTD_NEWS = "https://news.utdallas.edu/feed/"
+UTD_CALENDAR = "https://calendar.utdallas.edu/api/2/events?days=30&pp=100&page={page}"
+# campus news: only what a desk sign should not show (the AI-news filter would drop ordinary campus stories)
+CAMPUS_SENSITIVE = re.compile(r"\b(in memoriam|died|deaths?|killed|shooting|suicide|abuse|sexual|lawsuits?|arrest\w*)\b", re.I)
+AI_EVENT = re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])|(?i:artificial intelligence|machine learning|generative|data science|"
+                      r"chatgpt|copilot|large language model|prompt engineering)")
 _blocked = os.environ.get("BLOCKED_PATTERN", "").strip()
 BLOCKED = re.compile(_blocked, re.I) if _blocked else None
 
 
 def fetch(url, accept="*/*"):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept, "Accept-Encoding": "gzip"})
-    with urllib.request.urlopen(req, timeout=25) as r:
+    with urllib.request.urlopen(req, timeout=25, context=TLS) as r:
         data = r.read()
     return gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data
 
@@ -270,8 +284,22 @@ def weather_frame(now):
         d.text((x + 72, 372), f"{p['temperature']}°", font=font("Bold", 30), fill=0)
         fn, nl = fit_lines(p["shortForecast"], "Medium", 18, col - 82, 1, 14)
         d.text((x + 72, 408), nl[0], font=fn, fill=0)
-    d.text((M, 446), f"National Weather Service  ·  updated {stamp(now)}", font=font("Medium", 18), fill=0)
-    return img, f"weather: {label} {temp}° {sky}"
+    alert = None
+    try:   # active warnings and advisories for this point
+        feats = get_json(f"https://api.weather.gov/alerts/active?point={POINT[0]},{POINT[1]}")["features"]
+        if feats:
+            a = feats[0]["properties"]
+            end = a.get("ends") or a.get("expires")
+            alert = a["event"] + (f" until {stamp(datetime.fromisoformat(end).astimezone(TZ))}" if end else "")
+    except Exception:
+        pass
+    if alert:
+        d.rectangle([0, 434, W, H], fill=0)
+        fa, al = fit_lines("ALERT: " + alert, "SemiBold", 26, W - 2 * M, 1, 18)
+        d.text((M, 442), al[0], font=fa, fill=255)
+    else:
+        d.text((M, 446), f"National Weather Service  ·  updated {stamp(now)}", font=font("Medium", 18), fill=0)
+    return img, f"weather: {label} {temp}° {sky}" + (f"; ALERT {alert}" if alert else "")
 
 
 def news_frame(now):
@@ -299,6 +327,95 @@ def news_frame(now):
     return img, f"news: {f['lab']} | {f['title']} ({'; '.join(report)})"
 
 
+def utd_news_frame(now):
+    if BLOCKED is None:
+        return None, "UT Dallas news: BLOCKED_PATTERN missing, nothing published (fails closed)"
+    stories = []
+    for it in ET.fromstring(fetch(UTD_NEWS)).iter("item"):
+        try:
+            when = parsedate_to_datetime(it.findtext("pubDate") or "")
+        except (TypeError, ValueError):
+            continue
+        title = tidy(it.findtext("title")).rstrip(".")
+        raw = re.sub(r"^By [^|]{2,80}\|\s*", "", tidy(it.findtext("description")))      # drop the byline
+        sm = summary_of(raw, title)
+        cats = [c.text.strip() for c in it.findall("category") if c.text]
+        if not sm or CAMPUS_SENSITIVE.search(title + " " + sm) or BLOCKED.search(title + " " + sm) or LOOKS_LIKE_CODE.search(title):
+            continue
+        stories.append({"when": when, "title": title, "summary": sm, "kicker": cats[0] if cats else ""})
+    stories.sort(key=lambda f: f["when"], reverse=True)
+    if not stories:
+        return None, "UT Dallas news: nothing passed the filters"
+    f = stories[now.hour % min(len(stories), 5)]
+    img = Image.new("L", (W, H), 255)
+    d = ImageDraw.Draw(img)
+    band(d, "UT DALLAS NEWS", f"{f['when'].astimezone(TZ):%b %-d}")
+    y = 96
+    if f["kicker"]:
+        spaced(d, (M, y), f["kicker"].upper(), font("SemiBold", 20), 0, 2)
+        y += 34
+    ft, tl = fit_lines(f["title"], "Bold", 46, W - 2 * M, 3, 34)
+    for line in tl:
+        d.text((M, y), line, font=ft, fill=0)
+        y += int(ft.size * 1.15)
+    y += 12
+    fs, sl = fit_lines(f["summary"], "Medium", 28, W - 2 * M, max(2, 5 - len(tl)), 22)
+    for line in sl:
+        d.text((M, y), line, font=fs, fill=0)
+        y += int(fs.size * 1.3)
+    d.rectangle([M, 434, W - M, 435], fill=0)
+    d.text((M, 446), "UT Dallas News Center  ·  news.utdallas.edu", font=font("Medium", 18), fill=0)
+    return img, f"UT Dallas news: {f['title']}"
+
+
+def utd_events_frame(now):
+    events, page = [], 1
+    while page and page <= 8:
+        d = json.loads(fetch(UTD_CALENDAR.format(page=page), "application/json"))
+        for e in d.get("events", []):
+            ev = e["event"]
+            text = ev["title"] + " " + (ev.get("description_text") or "")
+            if not AI_EVENT.search(text) or CAMPUS_SENSITIVE.search(text) or (BLOCKED and BLOCKED.search(text)):
+                continue
+            for inst in ev.get("event_instances", []):
+                start = datetime.fromisoformat(inst["event_instance"]["start"]).astimezone(TZ)
+                if start >= now:
+                    events.append({"start": start, "all_day": inst["event_instance"].get("all_day"),
+                                   "title": tidy(ev["title"]), "where": tidy(ev.get("location_name") or "")})
+                    break
+        page = d.get("page", {}).get("next_page")
+    if BLOCKED is None:
+        return None, "UT Dallas events: BLOCKED_PATTERN missing, nothing published (fails closed)"
+    events.sort(key=lambda e: e["start"])
+    seen, rows = set(), []
+    for e in events:
+        if e["title"].lower() not in seen:
+            seen.add(e["title"].lower())
+            rows.append(e)
+    rows = rows[:3]
+    if not rows:
+        return None, "UT Dallas events: no AI-related events in the next 30 days"
+    img = Image.new("L", (W, H), 255)
+    d = ImageDraw.Draw(img)
+    band(d, "AI EVENTS AT UT DALLAS", "next 30 days")
+    y = 96
+    for e in rows:
+        d.text((M, y), f"{e['start']:%a %b %-d}".upper(), font=font("Bold", 24), fill=0)
+        d.text((M, y + 30), "All day" if e["all_day"] else stamp(e["start"]), font=font("Medium", 20), fill=0)
+        ft, tl = fit_lines(e["title"], "SemiBold", 28, W - M - 230, 2, 22)
+        yy = y
+        for line in tl:
+            d.text((230, yy), line, font=ft, fill=0)
+            yy += int(ft.size * 1.2)
+        if e["where"]:
+            fw, wl = fit_lines(e["where"], "Medium", 20, W - M - 230, 1, 16)
+            d.text((230, yy + 2), wl[0], font=fw, fill=0)
+        y += 112
+    d.rectangle([M, 434, W - M, 435], fill=0)
+    d.text((M, 446), "UT Dallas events calendar  ·  calendar.utdallas.edu", font=font("Medium", 18), fill=0)
+    return img, f"UT Dallas events: {len(rows)} shown"
+
+
 def to_bits(img):
     img = img.point(lambda v: 255 if v >= 128 else 0).convert("1")
     px, out = img.load(), bytearray()
@@ -316,7 +433,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     now = datetime.now(TZ)
     status = {"made": now.isoformat(timespec="seconds"), "frames": {}}
-    for slot, make in ((0, weather_frame), (1, news_frame)):
+    for slot, make in ((0, weather_frame), (1, news_frame), (2, utd_news_frame), (3, utd_events_frame)):
         try:
             img, note = make(now)
         except Exception as e:
@@ -331,7 +448,8 @@ def main():
     (OUT / "index.html").write_text(
         "<!doctype html><meta charset=utf-8><title>Desk sign frames</title>"
         "<body style='font-family:sans-serif;background:#ddd'><p>Frames for an e-ink desk sign, rebuilt every 30 minutes.</p>"
-        "<img src='live0.png' width=800><br><br><img src='live1.png' width=800></body>")
+        + "".join(f"<img src='live{n}.png' width=800><br><br>" for n in range(4) if (OUT / f"live{n}.png").exists())
+        + "</body>")
 
 
 if __name__ == "__main__":
